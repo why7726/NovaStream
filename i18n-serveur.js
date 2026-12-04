@@ -65,6 +65,7 @@ const EN = {
   'Indisponible': 'Unavailable',
   'Impossible': 'Not possible',
   'Requête invalide': 'Invalid request',
+  'Requête trop volumineuse': 'Request too large',
   'Paramètres invalides': 'Invalid parameters',
   'Enregistrement impossible': 'Could not save',
   'Statut invalide': 'Invalid status',

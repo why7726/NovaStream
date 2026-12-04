@@ -5156,6 +5156,22 @@ app.use((req, res) => {
   res.sendFile(path.join(distPath, 'index.html'));
 });
 
+/* Erreurs de la REQUÊTE (JSON cassé, corps trop gros) : c'est le client qui
+   se trompe — on répond 400/413 sans rien écrire. Avant, Express inscrivait
+   12 lignes de pile pour chacune : 857 dans le journal pendant un test de
+   charge, de quoi remplir un disque si quelqu'un s'amuse à en envoyer. */
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  const statut = Number(err?.status || err?.statusCode) || 500;
+  if (statut >= 400 && statut < 500) {
+    // Erreur levée avant le middleware de langue : on traduit ici.
+    const msg = statut === 413 ? 'Requête trop volumineuse' : 'Requête invalide';
+    return res.status(statut).json({ error: langueDe(req) === 'en' ? versAnglais(msg) : msg });
+  }
+  console.error(`[Erreur] ${req.method} ${String(req.originalUrl || '').slice(0, 120)} — ${err?.message || err}`);
+  res.status(500).json({ error: 'Erreur serveur' });
+});
+
 // ─── Create first invite code if none exist ─────────────────
 const codeCount = db.prepare('SELECT COUNT(*) as count FROM invitation_codes').get().count;
 if (codeCount === 0) {
