@@ -248,7 +248,15 @@ const plexService = {
       'X-Plex-Platform': 'Chrome',
       'X-Plex-Platform-Version': '120.0',
       'X-Plex-Session-Identifier': sessionId,
-      'X-Plex-Client-Profile-Extra': `append-transcode-target-audio-codec(type=audioProfile&context=universal&protocol=hls&audioCodec=aac);add-limitation(scope=videoTranscode&type=upperBound&name=video.bitrate&value=${bitrate});add-limitation(scope=videoTranscode&type=upperBound&name=video.width&value=${width});add-limitation(scope=videoTranscode&type=upperBound&name=video.height&value=${height});`
+      /* Syntaxe vérifiée contre Plex (journal sans « invalid directive ») :
+         directives séparées par « + », limites en scope=videoCodec. L'ancienne
+         écriture (« ; », scope=videoTranscode) était rejetée EN BLOC par Plex. */
+      'X-Plex-Client-Profile-Extra': [
+        'append-transcode-target-codec(type=videoProfile&context=streaming&protocol=hls&audioCodec=aac)',
+        `add-limitation(scope=videoCodec&scopeName=*&type=upperBound&name=video.bitrate&value=${bitrate}&replace=true)`,
+        `add-limitation(scope=videoCodec&scopeName=*&type=upperBound&name=video.width&value=${width}&replace=true)`,
+        `add-limitation(scope=videoCodec&scopeName=*&type=upperBound&name=video.height&value=${height}&replace=true)`,
+      ].join('+'),
     });
 
     /* Reprise : Plex démarre son transcodeur DIRECTEMENT au bon endroit. Sans
