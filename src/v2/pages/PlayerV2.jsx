@@ -231,14 +231,20 @@ function PlayerV2() {
   const relancesRef = useRef(0);
   const relanceEnCoursRef = useRef(false);
 
-  const sessionPerdue = useCallback(() => {
+  const derniereRelanceRef = useRef(0);
+  const sessionPerdue = useCallback((horsQuota = false) => {
     if (relanceEnCoursRef.current) return;
     const media = mediaRef.current;
     if (!media) return;
-    if (relancesRef.current >= 3) { destroyHLS(); setAttente('bloque'); return; }
+    /* Le quota de 3 vaut pour une panne qui se répète, pas pour tout le film :
+       après 2 min sans relance, on repart de zéro (un film de 3 h avec des
+       sauts et une pause pouvait l'épuiser, puis rester bloqué). */
+    if (Date.now() - derniereRelanceRef.current > 120000) relancesRef.current = 0;
+    if (!horsQuota && relancesRef.current >= 3) { destroyHLS(); setAttente('bloque'); return; }
 
     relanceEnCoursRef.current = true;
-    relancesRef.current += 1;
+    derniereRelanceRef.current = Date.now();
+    if (!horsQuota) relancesRef.current += 1;
     const video = videoRef.current;
     resumeTimeRef.current = video?.currentTime || resumeTimeRef.current || 0;
     console.warn(`[Player] session de transcodage perdue → relance ${relancesRef.current}/3 à ${Math.round(resumeTimeRef.current)}s`);
@@ -769,15 +775,33 @@ function PlayerV2() {
     if (!media || playbackMethod !== 'hls') return;
     /* Toutes les 10 s, comme Plex Web. À 30 s on jouait avec le feu : le
        compteur d'inactivité de Plex tourne pendant ce temps-là. */
+    /* Téléphone verrouillé, appli en arrière-plan : la page est gelée et ne
+       « bat » plus. Après 3 min sans nouvelles, Plex ferme la session. Au retour,
+       le lecteur finissait ce qu'il avait en mémoire puis redemandait en boucle
+       une session morte (soirée du 3/12). On la reconstruit tout de suite, à la
+       même seconde, sans attendre l'erreur. */
+    let dernierBattement = Date.now();
     const battement = () => {
       const video = videoRef.current;
       if (!video) return;
+      const silence = Date.now() - dernierBattement;
+      dernierBattement = Date.now();
+      if (silence > 150000 && hlsRef.current && !remuxRef.current) {
+        console.warn(`[Player] page restée gelée ${Math.round(silence / 1000)} s → nouvelle session de transcodage`);
+        sessionPerdue(true);
+        return;
+      }
       plexService.pingTranscodeSession(id, video.currentTime, video.duration, video.paused ? 'paused' : 'playing');
     };
     battement();
     pingIntervalRef.current = setInterval(battement, 10000);
-    return () => { if (pingIntervalRef.current) clearInterval(pingIntervalRef.current); };
-  }, [media, id, playbackMethod]);
+    const auRetour = () => { if (document.visibilityState === 'visible') battement(); };
+    document.addEventListener('visibilitychange', auRetour);
+    return () => {
+      if (pingIntervalRef.current) clearInterval(pingIntervalRef.current);
+      document.removeEventListener('visibilitychange', auRetour);
+    };
+  }, [media, id, playbackMethod, sessionPerdue]);
 
   /* ── Préchauffage de l'épisode suivant ──
      Dans les 90 dernières secondes, on va chercher la fiche du prochain
