@@ -33,6 +33,7 @@ export function creerFiltrePrive({ lister, actif, exclues, adulte = () => [], ac
   let adTitres = new Set();
   let adFichiers = new Set();
   let adMeta = [];            // fiches des titres classés (pour l'onglet +18)
+  let dernierCompteAdulte = -1;
 
   const sections = () => new Set((exclues() || []).map(String));
 
@@ -57,10 +58,21 @@ export function creerFiltrePrive({ lister, actif, exclues, adulte = () => [], ac
           for (const s of await lister(`/library/metadata/${id}/children`).catch(() => [])) noter(s);
           for (const e of await lister(`/library/metadata/${id}/allLeaves`).catch(() => [])) noter(e);
         }
-      } catch (e) { console.warn('[+18] titre illisible', id, e.message); }
+      } catch (e) {
+        /* Panne passagère (Plex qui redémarre, jeton refusé un instant) : on
+           garde ce qu'on savait de ce titre plutôt que de le faire disparaître
+           de l'onglet +18 jusqu'au prochain relevé, 10 min plus tard. */
+        const avant = adMeta.find((m) => String(m.ratingKey) === id);
+        if (avant) { noter(avant); metas.push(avant); }
+        for (const k of adTitres) t.add(k);
+        for (const k of adFichiers) f.add(k);
+        console.warn('[+18] titre illisible', id, e.message);
+      }
     }
     adTitres = t; adFichiers = f; adMeta = metas;
-    if (t.size) console.log(`[+18] ${ids.length} titre(s) du serveur classé(s) +18`);
+    // Une ligne quand le nombre change, pas toutes les 10 minutes.
+    if (t.size && ids.length !== dernierCompteAdulte) console.log(`[+18] ${ids.length} titre(s) du serveur classé(s) +18`);
+    dernierCompteAdulte = ids.length;
   }
 
   /** Relève les identifiants à bloquer. À appeler après un changement de réglage. */

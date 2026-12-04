@@ -1335,11 +1335,15 @@ async function seriesEntierementVues(userId) {
   `).all(userId).map((r) => String(r.seriesId));
 
   const ids = [];
-  for (const serie of candidates.slice(0, 60)) {
-    try {
-      const eps = await episodesDeSerie(serie);
-      if (eps.length && eps.every((e) => vus.has(String(e.ratingKey)))) ids.push(serie);
-    } catch { /* série illisible : on la laisse sans coche */ }
+  const liste = candidates.slice(0, 60);
+  // Par paquets de 8 en parallèle : une à une, ~1,5 s à froid (mesuré le 4/12).
+  for (let i = 0; i < liste.length; i += 8) {
+    await Promise.all(liste.slice(i, i + 8).map(async (serie) => {
+      try {
+        const eps = await episodesDeSerie(serie);
+        if (eps.length && eps.every((e) => vus.has(String(e.ratingKey)))) ids.push(serie);
+      } catch { /* série illisible : on la laisse sans coche */ }
+    }));
   }
 
   seriesVuesCache.set(userId, { at: Date.now(), ids });
@@ -1401,7 +1405,7 @@ async function infoMedia(mediaId) {
   try {
     const d = await plexJson(`/library/metadata/${mediaId}`);
     const m = (d?.MediaContainer?.Metadata || [])[0];
-    if (!m) return cache || null;
+    if (!m) return cache ? { ...cache, absent: true } : null;
     const row = {
       mediaId: String(mediaId), type: m.type || '',
       seriesId: m.grandparentRatingKey ? String(m.grandparentRatingKey) : null,
@@ -1417,7 +1421,13 @@ async function infoMedia(mediaId) {
                   thumb = excluded.thumb, art = excluded.art, at = datetime('now')`)
       .run(row.mediaId, row.type, row.seriesId, row.seasonIndex, row.episodeIndex, row.thumb, row.art);
     return row;
-  } catch { return cache || null; }
+  } catch (e) {
+    /* 404 : le titre a quitté le serveur (supprimé, ré-importé sous un autre
+       numéro). Il restait dans « Reprendre » avec une image cassée. Toute
+       autre panne (Plex éteint…) : on garde ce qu'on sait. */
+    if (/\b404\b/.test(e.message)) return cache ? { ...cache, absent: true } : { absent: true };
+    return cache || null;
+  }
 }
 
 const epsCache = new Map();   // seriesId → { at, eps }
@@ -1456,6 +1466,7 @@ app.get('/api/progress/list/continue', authMiddleware, async (req, res) => {
     const seriesVues = new Set();
     for (const r of enCours) {
       const info = await infoMedia(r.mediaId);
+      if (info?.absent) { r.absent = true; continue; }
       if (info?.seriesId) seriesVues.add(info.seriesId);
       r.thumbPath = info ? (info.type === 'episode' ? (info.thumb || info.art) : (info.art || info.thumb)) : null;
       r.imageType = info?.type === 'episode' ? 'still' : 'backdrop';
@@ -1513,7 +1524,7 @@ app.get('/api/progress/list/continue', authMiddleware, async (req, res) => {
       });
     }
 
-    const items = [...enCours, ...suites]
+    const items = [...enCours.filter((r) => !r.absent), ...suites]
       .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)))
       .slice(0, 20);
     res.json({ items });
@@ -2067,7 +2078,12 @@ app.get('/api/versions/:ratingKey', authMiddleware, async (req, res) => {
     const sectionId = show.librarySectionID;
 
     const mine = (m) => String(m.grandparentRatingKey) === key && Number(m.parentIndex) === season;
-    const all = ((await plexJson(`/library/sections/${sectionId}/all?type=4&${EXCLUDE}`))?.MediaContainer?.Metadata || []).filter(mine);
+    /* show.id + season.index : Plex ne renvoie que CETTE saison. Avant, on
+       listait tous les épisodes de la bibliothèque (3 500 pour les animés),
+       une fois par langue : ~6 s pour ouvrir une fiche (mesuré le 4/12).
+       Le filtre `mine` reste, au cas où un serveur ignore ces paramètres. */
+    const portee = `show.id=${encodeURIComponent(key)}&season.index=${season}`;
+    const all = ((await plexJson(`/library/sections/${sectionId}/all?type=4&${portee}&${EXCLUDE}`))?.MediaContainer?.Metadata || []).filter(mine);
     if (!all.length) return res.json({ supported: false });
 
     /* On interroge TOUTES les langues declarees de la bibliotheque, pas
@@ -2088,7 +2104,7 @@ app.get('/api/versions/:ratingKey', authMiddleware, async (req, res) => {
       if (estAbsurde(k)) continue;
       const cible = estFr(k) ? frKeys : autresKeys;
       try {
-        const d = await plexJson(`/library/sections/${sectionId}/all?type=4&audioLanguage=${encodeURIComponent(k)}&${EXCLUDE}`);
+        const d = await plexJson(`/library/sections/${sectionId}/all?type=4&${portee}&audioLanguage=${encodeURIComponent(k)}&${EXCLUDE}`);
         (d?.MediaContainer?.Metadata || []).filter(mine).forEach((e) => cible.add(String(e.ratingKey)));
       } catch { /* une langue muette n'empeche pas les autres */ }
     }
@@ -3289,11 +3305,79 @@ db.exec(`CREATE TABLE IF NOT EXISTS playback_stats (
   at TEXT DEFAULT (datetime('now'))
 )`);
 
+try { db.exec('ALTER TABLE playback_stats ADD COLUMN raison TEXT'); } catch { /* déjà là */ }
+try { db.exec('ALTER TABLE playback_stats ADD COLUMN appareil TEXT'); } catch { /* déjà là */ }
+
+/* Raisons possibles d'un transcodage (liste fermée : rien d'arbitraire en base). */
+const RAISONS_LECTURE = new Set(['video', 'son', 'qualite', 'sous-titres', 'piste-son', 'safari', 'sans-mse']);
+/* « Chrome · Android » : assez pour comprendre qui transcode, sans garder
+   l'empreinte complète du navigateur. */
+function appareilDe(ua = '') {
+  const os = /iPhone|iPad/.test(ua) ? 'iOS' : /Android/.test(ua) ? 'Android' : /Windows/.test(ua) ? 'Windows'
+    : /Mac OS X/.test(ua) ? 'macOS' : /Linux/.test(ua) ? 'Linux' : 'autre';
+  const nav = /Electron|NovaStream/.test(ua) ? 'Appli' : /Edg\//.test(ua) ? 'Edge' : /OPR\//.test(ua) ? 'Opera'
+    : /SamsungBrowser/.test(ua) ? 'Samsung' : /Firefox\//.test(ua) ? 'Firefox' : /CriOS|Chrome\//.test(ua) ? 'Chrome'
+    : /Safari\//.test(ua) ? 'Safari' : 'autre';
+  return `${nav} · ${os}`;
+}
+
+/* ══ Temps de démarrage du transcodeur Plex ══════════════════════════════
+   De la demande à Nova jusqu'au premier segment servi. Normalement 1 à 2 s.
+   Le 3/12, 9 s partout : le pilote NVIDIA avait vidé le cache CUDA de Plex,
+   qui recompilait tout à chaque démarrage et à chaque saut — invisible sans
+   fouiller les journaux. On garde les 40 derniers et l'admin voit la médiane. */
+const debutsTranscodage = new Map();   // session → horodatage
+const tempsDemarrage = [];             // { ms, at }
+function noterDebutTranscodage(session, t0) {
+  if (!session) return;
+  debutsTranscodage.set(session, t0);
+  if (debutsTranscodage.size > 200) debutsTranscodage.delete(debutsTranscodage.keys().next().value);
+}
+function noterPremierSegment(session) {
+  const t0 = session && debutsTranscodage.get(session);
+  if (!t0) return;
+  debutsTranscodage.delete(session);
+  const ms = Date.now() - t0;
+  if (ms > 120000) return;             // session reprise bien plus tard : pas une mesure
+  tempsDemarrage.push({ ms, at: Date.now() });
+  if (tempsDemarrage.length > 40) tempsDemarrage.shift();
+  if (ms > 6000) console.warn(`[Transcode] démarrage lent : ${(ms / 1000).toFixed(1)} s avant le premier segment`);
+}
+
+app.get('/api/admin/lectures', authMiddleware, (req, res) => {
+  if (!req.user.isAdmin) return res.status(403).json({ error: 'Non autorisé' });
+  const depuis = "datetime('now','-30 days')";
+  const methodes = db.prepare(`SELECT method, COUNT(*) n FROM playback_stats WHERE at > ${depuis} GROUP BY method`).all();
+  const lignes = db.prepare(`SELECT raison, appareil, method FROM playback_stats WHERE at > ${depuis}`).all();
+  const raisons = {};
+  const appareils = {};
+  let sansRaison = 0;
+  for (const l of lignes) {
+    const a = l.appareil || 'inconnu';
+    appareils[a] = appareils[a] || { direct: 0, remux: 0, transcode: 0 };
+    appareils[a][l.method] = (appareils[a][l.method] || 0) + 1;
+    if (l.method !== 'transcode') continue;
+    if (!l.raison) { sansRaison++; continue; }
+    for (const r of l.raison.split(',')) raisons[r] = (raisons[r] || 0) + 1;
+  }
+  const ms = tempsDemarrage.map((x) => x.ms).sort((a, b) => a - b);
+  const mediane = ms.length ? ms[Math.floor(ms.length / 2)] : null;
+  res.json({
+    methodes: Object.fromEntries(methodes.map((m) => [m.method, m.n])),
+    raisons, sansRaison,
+    appareils: Object.entries(appareils).map(([appareil, n]) => ({ appareil, ...n }))
+      .sort((a, b) => (b.direct + b.remux + b.transcode) - (a.direct + a.remux + a.transcode)),
+    demarrage: { mediane, mesures: ms.length, lent: mediane != null && mediane > 5000 },
+  });
+});
+
 app.post('/api/playback-method', authMiddleware, (req, res) => {
   const m = ['direct', 'remux'].includes(req.body?.method) ? req.body.method : 'transcode';
+  const raisons = (Array.isArray(req.body?.raisons) ? req.body.raisons : [])
+    .map(String).filter((r) => RAISONS_LECTURE.has(r)).slice(0, 7);
   try {
-    db.prepare('INSERT INTO playback_stats (userId, mediaId, method) VALUES (?, ?, ?)')
-      .run(req.user.id, String(req.body?.mediaId || ''), m);
+    db.prepare('INSERT INTO playback_stats (userId, mediaId, method, raison, appareil) VALUES (?, ?, ?, ?, ?)')
+      .run(req.user.id, String(req.body?.mediaId || '').slice(0, 40), m, m === 'transcode' ? raisons.join(',') || null : null, appareilDe(req.get('user-agent')));
     db.prepare("DELETE FROM playback_stats WHERE at < datetime('now','-60 days')").run();
   } catch {}
   res.json({ ok: true });
@@ -3317,6 +3401,7 @@ app.get('/api/admin/overview', authMiddleware, async (req, res) => {
   `).all();
   const direct = lectures.find((x) => x.method === 'direct')?.n || 0;
   const transcode = lectures.find((x) => x.method === 'transcode')?.n || 0;
+  const remux = lectures.find((x) => x.method === 'remux')?.n || 0;
 
   let sessions = [];
   try {
@@ -3332,7 +3417,7 @@ app.get('/api/admin/overview', authMiddleware, async (req, res) => {
   const suivis = db.prepare('SELECT COUNT(DISTINCT ratingKey) n FROM series_follows').get().n;
   const demandes = db.prepare("SELECT COUNT(*) n FROM content_requests WHERE status = 'pending'").get().n;
 
-  res.json({ disques, lectures: { direct, transcode }, sessions, suivis, demandes });
+  res.json({ disques, lectures: { direct, remux, transcode }, sessions, suivis, demandes });
 });
 
 /* ══ Surveillance des disques ══════════════════════════════════════════
@@ -3842,6 +3927,7 @@ app.get('/plex-transcode/start', proxyAuth, async (req, res) => {
     const queryString = clientParams.toString();
 
     // Step 1: Call decision to prepare the transcode session
+    const debutTranscodage = Date.now();
     console.log('[Transcode] Calling decision...');
     const decisionUrl = `${PLEX_URL}/video/:/transcode/universal/decision?${queryString}`;
     const decisionRes = await fetch(decisionUrl, {
@@ -3868,6 +3954,7 @@ app.get('/plex-transcode/start', proxyAuth, async (req, res) => {
     }
 
     const body = await m3u8Res.text();
+    noterDebutTranscodage(clientParams.get('session'), debutTranscodage);
     const host = req.get('host');
     // On propage le jeton reçu en ?nova= : indispensable au lecteur natif iOS.
     const rewritten = rewriteHLSPlaylist(body, host, req.query.nova);
@@ -4941,6 +5028,7 @@ app.use('/plex', proxyAuth, async (req, res) => {
       if (response.status === 401) console.error('[Plex Proxy ERROR] AUTHENTICATION FAILED - Check PLEX_TOKEN');
     } else {
       console.log(`[Plex Proxy OK] ${response.status} (${contentType}) for ${plexPath.substring(0, 50)}`);
+      if (plexPath.endsWith('.ts')) noterPremierSegment(plexPath.match(/\/session\/([^/]+)\//)?.[1]);
     }
 
     // ─── HLS Playlists (.m3u8) — rewrite URLs ────────────────

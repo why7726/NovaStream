@@ -49,18 +49,17 @@ function qualiteSelonReseau() {
   const type = c.effectiveType || '';
 
   if (c.saveData) return QUALITY_OPTIONS[3];                                   // 480p — économie de données
-  if (debit !== null) {
-    if (debit < 1.5) return QUALITY_OPTIONS[3];                                // 480p
-    if (debit < 4) return QUALITY_OPTIONS[2];                                  // 720p
-    if (debit < 9) return QUALITY_OPTIONS[1];                                  // 1080p
-    // Débit correct mais latence catastrophique : le transcodage n'aura jamais
-    // d'avance, on reste prudent.
-    if (latence !== null && latence > 500) return QUALITY_OPTIONS[1];
-    return QUALITY_OPTIONS[0];
-  }
-  // Aucun chiffre : l'étiquette, en dernier recours.
   if (/^(slow-2g|2g)$/.test(type)) return QUALITY_OPTIONS[3];
   if (type === '3g') return QUALITY_OPTIONS[2];
+  /* Connexion « 4g » (correcte) : on NE se fie PAS au débit annoncé. Chrome
+     l'estime grossièrement et le sous-évalue tant qu'il n'a rien téléchargé
+     de gros — mesuré le 4/12 : 1,6 Mb/s annoncés… en local, 50 ms de latence.
+     Résultat, on démarrait en 720p, ce qui forçait un transcodage Plex (image
+     dégradée, sauts plus lents) au lieu de la lecture directe ou du
+     remballage. On démarre donc en original ; si ça traîne, l'écran
+     d'attente propose la qualité réduite. */
+  if (debit !== null && debit < 0.5) return QUALITY_OPTIONS[3];               // vraiment rien ne passe
+  if (latence !== null && latence > 800) return QUALITY_OPTIONS[1];            // lien très lointain
   return QUALITY_OPTIONS[0];
 }
 
@@ -416,6 +415,9 @@ function PlayerV2() {
     }
   }, [destroyHLS, sessionPerdue]);
 
+  /* Une lecture = un rapport : les relances et les sauts (qui rappellent
+     loadPlayback) gonflaient les statistiques. */
+  const rapportLectureRef = useRef('');
   const loadPlayback = useCallback((mediaData, audioId, subId, quality) => {
     if (!mediaData) return;
     const playback = plexService.getPlaybackUrl(mediaData.id, mediaData, {
@@ -430,11 +432,16 @@ function PlayerV2() {
     /* On dit au serveur COMMENT on lit : c'est la seule façon de savoir si le
        travail sur les codecs et les sous-titres évite vraiment des
        transcodages (tableau de bord admin). */
+    const methodeLecture = playback.method === 'remux' ? 'remux' : playback.isHLS ? 'transcode' : 'direct';
+    const cleRapport = `${mediaData.id}|${methodeLecture}`;
+    if (rapportLectureRef.current !== cleRapport) {
+    rapportLectureRef.current = cleRapport;
     fetch(`${apiBase}/api/playback-method`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders() },
-      body: JSON.stringify({ mediaId: mediaData.id, method: playback.method === 'remux' ? 'remux' : playback.isHLS ? 'transcode' : 'direct' }),
+      body: JSON.stringify({ mediaId: mediaData.id, method: playback.method === 'remux' ? 'remux' : playback.isHLS ? 'transcode' : 'direct', raisons: playback.raisons || [] }),
     }).catch(() => {});
+    }
     if (playback.isHLS) {
       loadHLSStream(playback.url);
       // Remballage : la vidéo n'est pas ré-encodée, le sous-titre texte arrive à part.
@@ -786,7 +793,8 @@ function PlayerV2() {
       if (!video) return;
       const silence = Date.now() - dernierBattement;
       dernierBattement = Date.now();
-      if (silence > 150000 && hlsRef.current && !remuxRef.current) {
+      // Plex ferme après 3 min sans nouvelles, le remballage Nova après 4 min.
+      if (silence > (remuxRef.current ? 220000 : 150000) && hlsRef.current) {
         console.warn(`[Player] page restée gelée ${Math.round(silence / 1000)} s → nouvelle session de transcodage`);
         sessionPerdue(true);
         return;

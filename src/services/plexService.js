@@ -311,7 +311,16 @@ const plexService = {
 
     // If a non-default quality is selected, we MUST transcode (to lower the bitrate)
     // even if the audio is compatible.
-    const isOriginalQuality = !quality || quality.id === 'original';
+    /* Une qualité réduite qui tient DÉJÀ l'original (1080p à 5 Mb/s demandé
+       en « 1080p · 10 Mb/s ») ne réduit rien : réencoder ne ferait que dégrader
+       l'image et ralentir chaque saut. On lit alors l'original (remballage ou
+       lecture directe). Fréquent : la qualité de départ suit l'estimation de
+       débit du navigateur, souvent prudente. */
+    const [qL, qH] = String(quality?.res || '').split('x').map(Number);
+    const tientDeja = !!quality && mediaInfo?.sourceBitrate && mediaInfo?.sourceHeight
+      && mediaInfo.sourceBitrate <= Number(quality.bitrate || 0)
+      && mediaInfo.sourceHeight <= (qH || 0) && (mediaInfo.sourceWidth || 0) <= (qL || 0);
+    const isOriginalQuality = !quality || quality.id === 'original' || tientDeja;
 
     // Direct play serves the RAW file, so the browser plays the file's FIRST
     // audio track (NOT Plex's "selected"/preferred one) and shows no subtitles.
@@ -366,10 +375,23 @@ const plexService = {
 
     if (audioNeedsTranscode || videoNeedsTranscode || !isOriginalQuality || !audioIsFirstTrack || wantsSubtitles) {
       // Audio ou vidéo incompatible, ou qualité réduite → transcodeur Plex (HLS)
+      /* Pourquoi on transcode : remonté à l'admin (onglet Lectures), pour
+         savoir quoi améliorer au lieu de deviner. */
+      const raisons = [];
+      if (videoNeedsTranscode) raisons.push('video');
+      if (!isOriginalQuality) raisons.push('qualite');
+      if (wantsSubtitles) raisons.push('sous-titres');
+      if (audioNeedsTranscode) raisons.push('son');
+      if (!audioIsFirstTrack) raisons.push('piste-son');
+      if (!videoNeedsTranscode && isOriginalQuality && !wantsSubtitles) {
+        if (safari) raisons.push('safari');
+        else if (!mse) raisons.push('sans-mse');
+      }
       return {
         url: this.getTranscodeUrl(ratingKey, { audioStreamID, subtitleStreamID, quality, offset }),
         isHLS: true,
-        method: 'transcode'
+        method: 'transcode',
+        raisons,
       };
     } else {
       // Audio compatible → lecture directe du fichier brut. Le lecteur ira
@@ -773,6 +795,11 @@ const plexService = {
     if (item.Media?.[0]) {
       formatted.videoCodec = (item.Media[0].videoCodec || '').toLowerCase();
       formatted.container = (item.Media[0].container || '').toLowerCase();
+      // Débit (kb/s) et taille du fichier : une « qualité réduite » plus large
+      // que l'original ne réduit rien (voir getPlaybackUrl).
+      formatted.sourceBitrate = Number(item.Media[0].bitrate) || null;
+      formatted.sourceWidth = Number(item.Media[0].width) || null;
+      formatted.sourceHeight = Number(item.Media[0].height) || null;
     }
 
     // Extract stream information with codec details
