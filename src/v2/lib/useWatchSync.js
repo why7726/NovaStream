@@ -107,7 +107,13 @@ export default function useWatchSync(videoRef) {
          le battement régulier ne recale qu'au-delà de 2,5 s, pour ne pas
          « courir après » l'hôte pendant un chargement. */
       let enAttente = null;
-      const apply = (st, seuil = 1) => {
+      /* Dernier saut fait pour suivre l'hôte. Tant que la vidéo charge encore
+         à cet endroit, le battement régulier ne doit PAS relancer un saut : avec
+         un transcodage, chaque saut redémarre le chargement à zéro. Le 3/12, un
+         chargement de ~17 s dépassait le seuil, le battement re-sautait, ce qui
+         relançait encore le chargement : l'invité ne rattrapait jamais l'hôte. */
+      let dernierSaut = null;   // { at, position }
+      const apply = (st, seuil = 1, battement = false) => {
         const v = video(); if (!v || !st) return;
         // Vidéo pas encore prête (épisode qui charge) : on appliquera dès qu'elle l'est.
         if (v.readyState < 1) {
@@ -122,7 +128,18 @@ export default function useWatchSync(videoRef) {
         }
         suppress = true;
         const ecart = st.position - v.currentTime;   // > 0 : on est en retard
-        if (Math.abs(ecart) > seuil) {
+        const chargeEncore = dernierSaut && Date.now() - dernierSaut.at < 45000 && (v.seeking || v.readyState < 3);
+        if (battement && chargeEncore) {
+          /* Encore en train de charger le dernier saut : on attend qu'il aboutisse.
+             Le battement suivant recalera s'il le faut. On ne re-saute que si
+             l'hôte est parti ailleurs (> 30 s du saut en cours). */
+          const attendu = dernierSaut.position + (st.playing ? (Date.now() - dernierSaut.at) / 1000 : 0);
+          if (Math.abs(st.position - attendu) > 30) {
+            dernierSaut = { at: Date.now(), position: st.position };
+            try { v.currentTime = st.position; } catch {}
+          }
+        } else if (Math.abs(ecart) > seuil) {
+          dernierSaut = { at: Date.now(), position: st.position };
           try { v.currentTime = st.position; } catch {}
           v.playbackRate = 1;
         } else if (st.playing && !v.paused && Math.abs(ecart) > 0.35) {
@@ -138,7 +155,7 @@ export default function useWatchSync(videoRef) {
         setTimeout(() => { suppress = false; }, 350);
       };
       offs.push(on('control', (st) => apply(st, 1)));
-      offs.push(on('sync', (st) => apply(st, 2.5)));
+      offs.push(on('sync', (st) => apply(st, 2.5, true)));
     }
 
     return () => { offs.forEach((fn) => fn && fn()); const v = video(); if (v) v.playbackRate = 1; };
